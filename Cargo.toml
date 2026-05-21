@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 authors = ["Vlad Bordei <bordeivlad@gmail.com>"]
 description = "MCP server that records and replays agent tool-call trajectories for deterministic regression testing"
+license = "Apache-2.0"
+repository = "https://github.com/p-vbordei/shack-session-replay"
+readme = "README.md"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

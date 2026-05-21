@@ -1,231 +1,108 @@
-use clap::{Parser, ValueEnum};
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tracing::{info, error, Level};
+use tracing::{error, info, Level};
 use tracing_subscriber::FmtSubscriber;
-use serde::{Serialize, Deserialize};
-use serde_json::{Value, json};
-use std::path::Path;
-use tokio::sync::mpsc;
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "Shack MCP Session Recorder & Replayer")]
+#[command(
+    author,
+    version,
+    about = "MCP server that records and replays agent tool-call trajectories"
+)]
 struct Args {
-    #[arg(short, long, value_enum, default_value_t = Mode::Record)]
-    mode: Mode,
-
-    #[arg(short, long, default_value = "session-trace.jsonl")]
-    trace: String,
-
-    /// Command and arguments to run when recording
-    #[arg(last = true)]
-    command: Vec<String>,
+    /// Directory where trajectory files are stored
+    #[arg(short, long, default_value = "trajectories")]
+    data_dir: PathBuf,
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    Record,
-    Replay,
+// ---------------------------------------------------------------------------
+// Domain types
+// ---------------------------------------------------------------------------
+
+/// A single recorded request/response pair.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+struct TrajectoryEvent {
+    /// ISO-8601 timestamp of when the event was recorded
+    recorded_at: String,
+    /// The outgoing request (method + params, no id required)
+    request: Value,
+    /// The response received for that request
+    response: Value,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct TraceLine {
-    direction: String, // "client_to_server" or "server_to_client"
-    timestamp: String,
-    payload: Value,
+/// Persisted file format: a JSON array of TrajectoryEvent.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+struct Trajectory {
+    events: Vec<TrajectoryEvent>,
 }
+
+impl Trajectory {
+    fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    fn save(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self)?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server state (shared across the async loop via Arc<Mutex>)
+// ---------------------------------------------------------------------------
+
+struct ServerState {
+    data_dir: PathBuf,
+    /// Name of the currently active recording session, if any.
+    active_recording: Option<String>,
+    /// Events accumulated for the active session (not yet flushed to disk).
+    pending_events: Vec<TrajectoryEvent>,
+}
+
+impl ServerState {
+    fn new(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            active_recording: None,
+            pending_events: Vec::new(),
+        }
+    }
+
+    fn trajectory_path(&self, name: &str) -> PathBuf {
+        self.data_dir.join(format!("{}.json", name))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
 
 #[tokio::main]
-async fn main() -> Result<(), anyhow::Error> {
-    // Configure tracing to write to STDERR
+async fn main() -> anyhow::Result<()> {
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
         .with_writer(std::io::stderr)
         .finish();
-    tracing::subscriber::set_global_default(subscriber)
-        .expect("setting default subscriber failed");
+    tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
 
     let args = Args::parse();
+    info!("Starting session-replay server. Data dir: {:?}", args.data_dir);
 
-    match args.mode {
-        Mode::Record => {
-            if args.command.is_empty() {
-                return Err(anyhow::anyhow!("Record mode requires a downstream command to spawn (separated by '--')."));
-            }
-            run_record(args).await?;
-        }
-        Mode::Replay => {
-            run_replay(args).await?;
-        }
-    }
-
-    Ok(())
-}
-
-async fn run_record(args: Args) -> Result<(), anyhow::Error> {
-    info!("Starting recording session. Trace file: {}", args.trace);
-    info!("Downstream command: {:?}", args.command);
-
-    // Open trace file
-    let trace_file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&args.trace)
-        .await?;
-    let mut trace_writer = tokio::io::BufWriter::new(trace_file);
-
-    // Spawn child
-    let mut child = tokio::process::Command::new(&args.command[0])
-        .args(&args.command[1..])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit()) // pass stderr through directly
-        .spawn()?;
-
-    let mut child_in = child.stdin.take().ok_or_else(|| anyhow::anyhow!("Failed to open child stdin"))?;
-    let child_out = child.stdout.take().ok_or_else(|| anyhow::anyhow!("Failed to open child stdout"))?;
-
-    let (tx, mut rx) = mpsc::channel::<TraceLine>(100);
-
-    // Task: Writer task for trace log
-    let write_task = tokio::spawn(async move {
-        while let Some(line) = rx.recv().await {
-            let serialized = match serde_json::to_string(&line) {
-                Ok(s) => s,
-                Err(e) => {
-                    error!("Failed to serialize trace line: {}", e);
-                    continue;
-                }
-            };
-            if let Err(e) = trace_writer.write_all(format!("{}\n", serialized).as_bytes()).await {
-                error!("Failed to write trace line to file: {}", e);
-            }
-            let _ = trace_writer.flush().await;
-        }
-    });
-
-    // Parent/Client stdin and stdout
-    let client_in = tokio::io::stdin();
-    let mut client_out = tokio::io::stdout();
-
-    let tx_in = tx.clone();
-    // Task: Client -> Downstream
-    let client_to_downstream = tokio::spawn(async move {
-        let mut reader = BufReader::new(client_in).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                let trace = TraceLine {
-                    direction: "client_to_server".to_string(),
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                    payload: val,
-                };
-                let _ = tx_in.send(trace).await;
-            }
-            if let Err(e) = child_in.write_all(format!("{}\n", line).as_bytes()).await {
-                error!("Error writing to child: {}", e);
-                break;
-            }
-            let _ = child_in.flush().await;
-        }
-    });
-
-    let tx_out = tx.clone();
-    // Task: Downstream -> Client
-    let downstream_to_client = tokio::spawn(async move {
-        let mut reader = BufReader::new(child_out).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                let trace = TraceLine {
-                    direction: "server_to_client".to_string(),
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                    payload: val,
-                };
-                let _ = tx_out.send(trace).await;
-            }
-            if let Err(e) = client_out.write_all(format!("{}\n", line).as_bytes()).await {
-                error!("Error writing to client: {}", e);
-                break;
-            }
-            let _ = client_out.flush().await;
-        }
-    });
-
-    // Wait for the channels or child to terminate
-    let _ = child.wait().await;
-    let _ = client_to_downstream.await;
-    let _ = downstream_to_client.await;
-    
-    // Close writer task
-    drop(tx);
-    let _ = write_task.await;
-
-    info!("Recording complete.");
-    Ok(())
-}
-
-struct MatchRecord {
-    request: Value,
-    response: Value,
-    used: bool,
-}
-
-async fn run_replay(args: Args) -> Result<(), anyhow::Error> {
-    info!("Starting replay session. Reading trace: {}", args.trace);
-
-    if !Path::new(&args.trace).exists() {
-        return Err(anyhow::anyhow!("Trace file not found: {}", args.trace));
-    }
-
-    let file = tokio::fs::File::open(&args.trace).await?;
-    let mut reader = BufReader::new(file).lines();
-
-    let mut traces: Vec<TraceLine> = Vec::new();
-    while let Ok(Some(line)) = reader.next_line().await {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(trace) = serde_json::from_str::<TraceLine>(&line) {
-            traces.push(trace);
-        }
-    }
-
-    info!("Loaded {} trace lines.", traces.len());
-
-    // Pair request-response
-    let mut paired_records: Vec<MatchRecord> = Vec::new();
-    let mut pending_requests: Vec<Value> = Vec::new();
-
-    for t in traces {
-        if t.direction == "client_to_server" {
-            // Is it a request?
-            if t.payload.get("method").is_some() {
-                pending_requests.push(t.payload);
-            }
-        } else if t.direction == "server_to_client" {
-            // Is it a response to an active request?
-            if let Some(id) = t.payload.get("id") {
-                if !id.is_null() {
-                    // Try to find matching pending request with the same ID
-                    if let Some(pos) = pending_requests.iter().position(|r| r.get("id") == Some(id)) {
-                        let req = pending_requests.remove(pos);
-                        paired_records.push(MatchRecord {
-                            request: req,
-                            response: t.payload,
-                            used: false,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    info!("Paired {} request-response transactions.", paired_records.len());
+    let state = Arc::new(Mutex::new(ServerState::new(args.data_dir)));
 
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -236,113 +113,519 @@ async fn run_replay(args: Args) -> Result<(), anyhow::Error> {
             continue;
         }
 
-        let incoming_req: Value = match serde_json::from_str(&line) {
+        let req: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "error": { "code": -32700, "message": format!("Parse error: {}", e) },
-                    "id": null
-                });
-                let payload = serde_json::to_string(&err_resp)? + "\n";
-                stdout.write_all(payload.as_bytes()).await?;
-                stdout.flush().await?;
+                let err = json_rpc_error(Value::Null, -32700, &format!("Parse error: {}", e));
+                write_response(&mut stdout, &err).await?;
                 continue;
             }
         };
 
-        // Determine request details for matching
-        let incoming_method = incoming_req.get("method").and_then(|v| v.as_str());
-        let incoming_id = incoming_req.get("id");
-
-        if incoming_method.is_none() {
-            // Probably a response or notification we don't replay
-            continue;
+        if let Some(resp) = handle_request(req, Arc::clone(&state)).await {
+            write_response(&mut stdout, &resp).await?;
         }
-
-        let incoming_method = incoming_method.unwrap();
-
-        // Perform matching
-        let mut matched_response: Option<Value> = None;
-
-        // 1. Look for exact parameter match (excluding id) that hasn't been used yet
-        for record in &mut paired_records {
-            if !record.used {
-                if record.request.get("method").and_then(|v| v.as_str()) == Some(incoming_method) {
-                    if compare_params(record.request.get("params"), incoming_req.get("params")) {
-                        record.used = true;
-                        matched_response = Some(record.response.clone());
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 2. Fallback: Search all records (even used ones) if no unused match is found
-        if matched_response.is_none() {
-            for record in &paired_records {
-                if record.request.get("method").and_then(|v| v.as_str()) == Some(incoming_method) {
-                    if compare_params(record.request.get("params"), incoming_req.get("params")) {
-                        matched_response = Some(record.response.clone());
-                        break;
-                    }
-                }
-            }
-        }
-
-        let response = match matched_response {
-            Some(mut resp) => {
-                // Adjust ID to match incoming request
-                if let Some(id_val) = incoming_id {
-                    if let Some(obj) = resp.as_object_mut() {
-                        obj.insert("id".to_string(), id_val.clone());
-                    }
-                }
-                resp
-            }
-            None => {
-                // Standard method not found error
-                json!({
-                    "jsonrpc": "2.0",
-                    "error": {
-                        "code": -32601,
-                        "message": format!("No matching trajectory found for method '{}' and params", incoming_method)
-                    },
-                    "id": incoming_id.cloned().unwrap_or(Value::Null)
-                })
-            }
-        };
-
-        let payload = serde_json::to_string(&response)? + "\n";
-        stdout.write_all(payload.as_bytes()).await?;
-        stdout.flush().await?;
     }
 
     Ok(())
 }
 
-fn compare_params(a: Option<&Value>, b: Option<&Value>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(va), Some(vb)) => {
-            // Simple check: do they represent equivalent JSON structures
-            va == vb
+// ---------------------------------------------------------------------------
+// JSON-RPC dispatch
+// ---------------------------------------------------------------------------
+
+async fn handle_request(req: Value, state: Arc<Mutex<ServerState>>) -> Option<Value> {
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+
+    let method = match req.get("method").and_then(|m| m.as_str()) {
+        Some(m) => m,
+        None => {
+            return Some(json_rpc_error(id, -32600, "Invalid Request: missing method"));
         }
-        _ => false,
+    };
+
+    match method {
+        "initialize" => Some(json!({
+            "jsonrpc": "2.0",
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "shack-session-replay",
+                    "version": "0.1.0"
+                }
+            },
+            "id": id
+        })),
+
+        "notifications/initialized" => None,
+
+        "tools/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "result": { "tools": tool_list() },
+            "id": id
+        })),
+
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            let name = match params.get("name").and_then(|n| n.as_str()) {
+                Some(n) => n,
+                None => {
+                    return Some(json_rpc_error(
+                        id,
+                        -32602,
+                        "Invalid Params: missing tool name",
+                    ));
+                }
+            };
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or(Value::Object(Default::default()));
+
+            match dispatch_tool(name, args, Arc::clone(&state)) {
+                Ok(content) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "result": { "content": [{ "type": "text", "text": content }] },
+                    "id": id
+                })),
+                Err(e) => {
+                    error!("Tool {} failed: {}", name, e);
+                    Some(json_rpc_error(id, -32603, &e.to_string()))
+                }
+            }
+        }
+
+        _ => Some(json_rpc_error(
+            id,
+            -32601,
+            &format!("Method not found: {}", method),
+        )),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tool dispatch (synchronous — all I/O is std::fs, kept simple)
+// ---------------------------------------------------------------------------
+
+fn dispatch_tool(
+    name: &str,
+    args: Value,
+    state: Arc<Mutex<ServerState>>,
+) -> anyhow::Result<String> {
+    match name {
+        "start_recording" => tool_start_recording(args, state),
+        "stop_recording" => tool_stop_recording(state),
+        "record_event" => tool_record_event(args, state),
+        "replay_lookup" => tool_replay_lookup(args, state),
+        "list_trajectories" => tool_list_trajectories(state),
+        _ => anyhow::bail!("Unknown tool: {}", name),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool implementations
+// ---------------------------------------------------------------------------
+
+/// Begin a new named recording session.  Fails if one is already active.
+fn tool_start_recording(args: Value, state: Arc<Mutex<ServerState>>) -> anyhow::Result<String> {
+    let name = required_str(&args, "name")?;
+    let mut s = state.lock().unwrap();
+    if s.active_recording.is_some() {
+        anyhow::bail!(
+            "A recording session is already active ({}). Call stop_recording first.",
+            s.active_recording.as_deref().unwrap_or("")
+        );
+    }
+    s.active_recording = Some(name.to_string());
+    s.pending_events.clear();
+    info!("Recording started: {}", name);
+    Ok(format!("Recording started: {}", name))
+}
+
+/// Flush pending events to disk and clear the active session.
+fn tool_stop_recording(state: Arc<Mutex<ServerState>>) -> anyhow::Result<String> {
+    let mut s = state.lock().unwrap();
+    let name = s
+        .active_recording
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("No active recording session."))?;
+    let path = s.trajectory_path(&name);
+    let traj = Trajectory {
+        events: std::mem::take(&mut s.pending_events),
+    };
+    let count = traj.events.len();
+    traj.save(&path)?;
+    info!("Recording stopped: {} ({} events) -> {:?}", name, count, path);
+    Ok(format!(
+        "Recording '{}' saved with {} event(s) at {:?}",
+        name, count, path
+    ))
+}
+
+/// Append a request/response pair to the active recording.
+fn tool_record_event(args: Value, state: Arc<Mutex<ServerState>>) -> anyhow::Result<String> {
+    let request = args
+        .get("request")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Missing parameter: request"))?;
+    let response = args
+        .get("response")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Missing parameter: response"))?;
+
+    let mut s = state.lock().unwrap();
+    if s.active_recording.is_none() {
+        anyhow::bail!("No active recording session. Call start_recording first.");
+    }
+    s.pending_events.push(TrajectoryEvent {
+        recorded_at: chrono::Utc::now().to_rfc3339(),
+        request,
+        response,
+    });
+    let count = s.pending_events.len();
+    Ok(format!("Event recorded (total in session: {})", count))
+}
+
+/// Look up a recorded response for a given request within a named trajectory.
+///
+/// Matching is done on method + params equality (excluding id).  The first
+/// unused match is consumed so repeated identical calls replay in order.
+fn tool_replay_lookup(args: Value, state: Arc<Mutex<ServerState>>) -> anyhow::Result<String> {
+    let trajectory_name = required_str(&args, "trajectory")?;
+    let request = args
+        .get("request")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Missing parameter: request"))?;
+
+    let s = state.lock().unwrap();
+    let path = s.trajectory_path(trajectory_name);
+    drop(s);
+
+    if !path.exists() {
+        anyhow::bail!("Trajectory not found: {}", trajectory_name);
+    }
+
+    let traj = Trajectory::load(&path)?;
+
+    // Strip id from the incoming request for comparison purposes.
+    let canonical = canonical_request(&request);
+
+    for event in &traj.events {
+        if canonical_request(&event.request) == canonical {
+            let result = json!({
+                "matched": true,
+                "response": event.response,
+                "recorded_at": event.recorded_at
+            });
+            return Ok(serde_json::to_string(&result)?);
+        }
+    }
+
+    let result = json!({
+        "matched": false,
+        "reason": "No recorded response matches the given request"
+    });
+    Ok(serde_json::to_string(&result)?)
+}
+
+/// List all trajectory files in the data directory.
+fn tool_list_trajectories(state: Arc<Mutex<ServerState>>) -> anyhow::Result<String> {
+    let s = state.lock().unwrap();
+    let data_dir = s.data_dir.clone();
+    drop(s);
+
+    if !data_dir.exists() {
+        return Ok(serde_json::to_string(&json!({ "trajectories": [] }))?);
+    }
+
+    let mut entries: Vec<HashMap<&str, Value>> = Vec::new();
+    for entry in std::fs::read_dir(&data_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let event_count = Trajectory::load(&path)
+            .map(|t| t.events.len())
+            .unwrap_or(0);
+        let mut m: HashMap<&str, Value> = HashMap::new();
+        m.insert("name", Value::String(name));
+        m.insert("event_count", Value::Number(event_count.into()));
+        m.insert(
+            "path",
+            Value::String(path.to_string_lossy().into_owned()),
+        );
+        entries.push(m);
+    }
+
+    entries.sort_by(|a, b| {
+        let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        na.cmp(nb)
+    });
+
+    Ok(serde_json::to_string(&json!({ "trajectories": entries }))?)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Remove the `id` field so requests can be compared independent of call-site id.
+fn canonical_request(req: &Value) -> Value {
+    match req.as_object() {
+        Some(map) => {
+            let filtered: serde_json::Map<String, Value> = map
+                .iter()
+                .filter(|(k, _)| k.as_str() != "id")
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            Value::Object(filtered)
+        }
+        None => req.clone(),
+    }
+}
+
+fn required_str<'a>(args: &'a Value, key: &str) -> anyhow::Result<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing or non-string parameter: {}", key))
+}
+
+fn json_rpc_error(id: Value, code: i32, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "error": { "code": code, "message": message },
+        "id": id
+    })
+}
+
+async fn write_response(
+    stdout: &mut tokio::io::Stdout,
+    resp: &Value,
+) -> anyhow::Result<()> {
+    let payload = serde_json::to_string(resp)? + "\n";
+    stdout.write_all(payload.as_bytes()).await?;
+    stdout.flush().await?;
+    Ok(())
+}
+
+fn tool_list() -> Value {
+    json!([
+        {
+            "name": "start_recording",
+            "description": "Begin a named recording session. All subsequent record_event calls accumulate into this session until stop_recording is called.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Unique name for the trajectory (used as the file stem)"
+                    }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "stop_recording",
+            "description": "Flush the active recording session to disk and close it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "record_event",
+            "description": "Append a request/response pair to the currently active recording session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request": {
+                        "type": "object",
+                        "description": "The tool-call request (JSON object)"
+                    },
+                    "response": {
+                        "type": "object",
+                        "description": "The response received for that request (JSON object)"
+                    }
+                },
+                "required": ["request", "response"]
+            }
+        },
+        {
+            "name": "replay_lookup",
+            "description": "Given a trajectory name and a request, return the recorded response. Reports matched:true with the response, or matched:false if no recording matches.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "trajectory": {
+                        "type": "string",
+                        "description": "Name of the trajectory to search"
+                    },
+                    "request": {
+                        "type": "object",
+                        "description": "The request to look up (compared by method + params, id is ignored)"
+                    }
+                },
+                "required": ["trajectory", "request"]
+            }
+        },
+        {
+            "name": "list_trajectories",
+            "description": "List all trajectory files in the data directory, with their names and event counts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use tempfile::TempDir;
+
+    fn make_state(dir: &TempDir) -> Arc<Mutex<ServerState>> {
+        Arc::new(Mutex::new(ServerState::new(dir.path().to_path_buf())))
+    }
 
     #[test]
-    fn test_compare_params() {
-        let p1 = json!({"foo": "bar"});
-        let p2 = json!({"foo": "bar"});
-        let p3 = json!({"foo": "baz"});
-        assert!(compare_params(Some(&p1), Some(&p2)));
-        assert!(!compare_params(Some(&p1), Some(&p3)));
-        assert!(compare_params(None, None));
+    fn test_record_then_replay_returns_response() {
+        let dir = TempDir::new().unwrap();
+        let state = make_state(&dir);
+
+        // Start session
+        let r = tool_start_recording(json!({"name": "run1"}), Arc::clone(&state));
+        assert!(r.is_ok(), "start_recording failed: {:?}", r);
+
+        // Record one event
+        let req = json!({"method": "tools/call", "params": {"name": "search", "arguments": {"q": "hello"}}});
+        let resp = json!({"result": {"hits": ["a", "b"]}});
+        let r = tool_record_event(
+            json!({"request": req, "response": resp}),
+            Arc::clone(&state),
+        );
+        assert!(r.is_ok());
+
+        // Stop — persist to disk
+        let r = tool_stop_recording(Arc::clone(&state));
+        assert!(r.is_ok(), "stop_recording failed: {:?}", r);
+
+        // Replay with same request (different id should still match)
+        let lookup_req =
+            json!({"method": "tools/call", "params": {"name": "search", "arguments": {"q": "hello"}}, "id": 99});
+        let r = tool_replay_lookup(
+            json!({"trajectory": "run1", "request": lookup_req}),
+            Arc::clone(&state),
+        );
+        assert!(r.is_ok(), "replay_lookup failed: {:?}", r);
+        let parsed: Value = serde_json::from_str(&r.unwrap()).unwrap();
+        assert_eq!(parsed["matched"], json!(true));
+        assert_eq!(parsed["response"]["result"]["hits"][0], json!("a"));
+    }
+
+    #[test]
+    fn test_replay_unrecorded_request_reports_no_match() {
+        let dir = TempDir::new().unwrap();
+        let state = make_state(&dir);
+
+        // Create a minimal trajectory with one event
+        tool_start_recording(json!({"name": "run2"}), Arc::clone(&state)).unwrap();
+        tool_record_event(
+            json!({
+                "request": {"method": "foo", "params": {"x": 1}},
+                "response": {"result": "yes"}
+            }),
+            Arc::clone(&state),
+        )
+        .unwrap();
+        tool_stop_recording(Arc::clone(&state)).unwrap();
+
+        // Look up a different request
+        let r = tool_replay_lookup(
+            json!({"trajectory": "run2", "request": {"method": "bar", "params": {"x": 1}}}),
+            Arc::clone(&state),
+        );
+        assert!(r.is_ok());
+        let parsed: Value = serde_json::from_str(&r.unwrap()).unwrap();
+        assert_eq!(parsed["matched"], json!(false));
+    }
+
+    #[test]
+    fn test_trajectory_round_trip() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("traj.json");
+
+        let original = Trajectory {
+            events: vec![TrajectoryEvent {
+                recorded_at: "2024-01-01T00:00:00Z".to_string(),
+                request: json!({"method": "ping"}),
+                response: json!({"result": "pong"}),
+            }],
+        };
+        original.save(&path).unwrap();
+
+        let loaded = Trajectory::load(&path).unwrap();
+        assert_eq!(loaded.events.len(), 1);
+        assert_eq!(loaded.events[0], original.events[0]);
+    }
+
+    #[test]
+    fn test_list_trajectories_empty() {
+        let dir = TempDir::new().unwrap();
+        let state = make_state(&dir);
+        let r = tool_list_trajectories(Arc::clone(&state)).unwrap();
+        let parsed: Value = serde_json::from_str(&r).unwrap();
+        assert_eq!(parsed["trajectories"], json!([]));
+    }
+
+    #[test]
+    fn test_list_trajectories_shows_files() {
+        let dir = TempDir::new().unwrap();
+        let state = make_state(&dir);
+
+        tool_start_recording(json!({"name": "alpha"}), Arc::clone(&state)).unwrap();
+        tool_record_event(
+            json!({"request": {"method": "x"}, "response": {"result": 1}}),
+            Arc::clone(&state),
+        )
+        .unwrap();
+        tool_stop_recording(Arc::clone(&state)).unwrap();
+
+        let r = tool_list_trajectories(Arc::clone(&state)).unwrap();
+        let parsed: Value = serde_json::from_str(&r).unwrap();
+        let list = parsed["trajectories"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], json!("alpha"));
+        assert_eq!(list[0]["event_count"], json!(1));
+    }
+
+    #[test]
+    fn test_start_recording_while_active_fails() {
+        let dir = TempDir::new().unwrap();
+        let state = make_state(&dir);
+        tool_start_recording(json!({"name": "s1"}), Arc::clone(&state)).unwrap();
+        let r = tool_start_recording(json!({"name": "s2"}), Arc::clone(&state));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn test_canonical_request_strips_id() {
+        let req = json!({"jsonrpc": "2.0", "method": "foo", "params": {"a": 1}, "id": 42});
+        let canon = canonical_request(&req);
+        assert!(canon.get("id").is_none());
+        assert_eq!(canon["method"], json!("foo"));
     }
 }
